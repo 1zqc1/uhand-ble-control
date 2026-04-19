@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BLE 机械手控制</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+    <style>
+        .sensor-card {
+            transition: all 0.3s ease;
+        }
+        .sensor-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 25px rgba(0,0,0,0.1);
+        }
+        .status-online { background: #10b981; }
+        .status-offline { background: #ef4444; }
+        .status-searching { background: #f59e0b; animation: pulse 1.5s infinite; }
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .bar-container {
+            height: 24px;
+            background: #e5e7eb;
+            border-radius: 4px;
+            overflow: hidden;
+        }
+        .bar-fill {
+            height: 100%;
+            transition: width 0.3s ease;
+            background: linear-gradient(90deg, #6366f1, #8b5cf6);
+        }
+        .rgb-preview {
+            width: 60px;
+            height: 60px;
+            border-radius: 8px;
+            border: 2px solid #e5e7eb;
+            transition: background-color 0.3s ease;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+    <!-- 顶部状态栏 -->
+    <header class="bg-white shadow-sm sticky top-0 z-50">
+        <div class="max-w-7xl mx-auto px-4 py-4">
+            <div class="flex items-center justify-between">
+                <div class="flex items-center gap-3">
+                    <div id="statusIndicator" class="w-4 h-4 rounded-full status-offline"></div>
+                    <h1 class="text-xl font-bold text-gray-800">BLE 机械手监控</h1>
+                </div>
+                <div class="flex items-center gap-4">
+                    <div id="deviceInfo" class="text-sm text-gray-500">
+                        <span id="deviceName">未连接</span>
+                    </div>
+                    <div class="text-sm text-gray-500">
+                        信号: <span id="rssi" class="text-blue-600">--</span> dBm
+                    </div>
+                    <div class="text-sm text-gray-500">
+                        包数: <span id="packets">0</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="max-w-7xl mx-auto px-4 py-6">
+        <!-- 连接状态 -->
+        <div class="sensor-card bg-white rounded-xl shadow-md p-6 mb-6">
+            <div class="flex items-center justify-between">
+                <div class="flex items-center gap-4">
+                    <div id="connectionStatus" class="text-lg font-semibold text-gray-700">
+                        等待连接BLE设备...
+                    </div>
+                </div>
+                <button onclick="location.reload()" class="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition">
+                    重新连接
+                </button>
+            </div>
+        </div>
+
+        <!-- RGB状态 -->
+        <div class="sensor-card bg-white rounded-xl shadow-md p-6 mb-6">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">RGB 颜色</h2>
+            <div class="flex items-center gap-6">
+                <div id="rgbPreview" class="rgb-preview" style="background-color: rgb(0, 0, 0);"></div>
+                <div class="flex-1">
+                    <div class="grid grid-cols-3 gap-4">
+                        <div>
+                            <div class="flex justify-between text-sm mb-1">
+                                <span class="text-gray-600">R (G)</span>
+                                <span id="rgbR" class="font-mono text-red-600">0</span>
+                            </div>
+                            <div class="bar-container">
+                                <div id="rgbRBar" class="bar-fill bg-red-500" style="width: 0%"></div>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-sm mb-1">
+                                <span class="text-gray-600">G (H)</span>
+                                <span id="rgbG" class="font-mono text-green-600">0</span>
+                            </div>
+                            <div class="bar-container">
+                                <div id="rgbGBar" class="bar-fill bg-green-500" style="width: 0%"></div>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-sm mb-1">
+                                <span class="text-gray-600">B (I)</span>
+                                <span id="rgbB" class="font-mono text-blue-600">0</span>
+                            </div>
+                            <div class="bar-container">
+                                <div id="rgbBBar" class="bar-fill bg-blue-500" style="width: 0%"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 舵机角度 -->
+        <div class="sensor-card bg-white rounded-xl shadow-md p-6">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">舵机角度</h2>
+            <div class="grid grid-cols-6 gap-4">
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">拇指 (A)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo0Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo0" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">食指 (B)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo1Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo1" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">中指 (C)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo2Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo2" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">无名指 (D)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo3Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo3" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">小指 (E)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo4Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo4" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+                <div class="text-center">
+                    <div class="text-sm text-gray-500 mb-2">手腕 (F)</div>
+                    <div class="relative pt-1">
+                        <div class="bar-container mb-1">
+                            <div id="servo5Bar" class="bar-fill" style="width: 50%"></div>
+                        </div>
+                        <span id="servo5" class="text-lg font-mono font-bold text-indigo-600">90°</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 原始数据 -->
+        <div class="sensor-card bg-white rounded-xl shadow-md p-6 mt-6">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">原始命令</h2>
+            <pre id="rawData" class="bg-gray-900 text-green-400 p-4 rounded-lg overflow-x-auto text-sm font-mono">
+Waiting for data...</pre>
+        </div>
+
+        <!-- 通信协议说明 -->
+        <div class="sensor-card bg-white rounded-xl shadow-md p-6 mt-6">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">通信协议</h2>
+            <div class="bg-gray-50 rounded-lg p-4 text-sm font-mono">
+                <table class="w-full text-left">
+                    <thead>
+                        <tr class="border-b">
+                            <th class="py-2">命令</th>
+                            <th class="py-2">功能</th>
+                            <th class="py-2">示例</th>
+                        </tr>
+                    </thead>
+                    <tbody class="text-gray-600">
+                        <tr class="border-b"><td class="py-2">A~F + 数值</td><td class="py-2">舵机1-6角度</td><td class="py-2">A90$</td></tr>
+                        <tr class="border-b"><td class="py-2">G + 数值</td><td class="py-2">红色分量</td><td class="py-2">G255$</td></tr>
+                        <tr class="border-b"><td class="py-2">H + 数值</td><td class="py-2">绿色分量</td><td class="py-2">H128$</td></tr>
+                        <tr class="border-b"><td class="py-2">I + 数值</td><td class="py-2">蓝色分量</td><td class="py-2">I64$</td></tr>
+                        <tr class="border-b"><td class="py-2">J</td><td class="py-2">显示RGB</td><td class="py-2">J$</td></tr>
+                        <tr><td class="py-2">Z0/Z1</td><td class="py-2">蜂鸣器关/开</td><td class="py-2">Z1$</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <footer class="text-center text-gray-400 text-sm py-6">
+        BLE Bridge &bull; DX-BT24 &bull; Phytium Pi V3
+    </footer>
+
+    <script>
+        // WebSocket连接
+        const socket = io();
+
+        let lastDataTime = 0;
+
+        // 连接状态
+        socket.on('connect', () => {
+            console.log('WebSocket connected');
+        });
+
+        socket.on('disconnect', () => {
+            console.log('WebSocket disconnected');
+        });
+
+        // BLE状态更新
+        socket.on('ble_state', (state) => {
+            const indicator = document.getElementById('statusIndicator');
+            const statusText = document.getElementById('connectionStatus');
+            const deviceName = document.getElementById('deviceName');
+
+            if (state.connected) {
+                indicator.className = 'w-4 h-4 rounded-full status-online';
+                statusText.textContent = `已连接: ${state.device_name}`;
+                deviceName.textContent = state.device_name;
+            } else {
+                indicator.className = 'w-4 h-4 rounded-full status-searching';
+                statusText.textContent = '搜索BLE设备中...';
+            }
+        });
+
+        // 数据更新
+        socket.on('data_update', (data) => {
+            lastDataTime = Date.now();
+            updateDisplay(data);
+        });
+
+        // 更新显示
+        function updateDisplay(data) {
+            // RSSI
+            document.getElementById('rssi').textContent = data.rssi || '--';
+
+            // RGB
+            const rgb = data.rgb || {r: 0, g: 0, b: 0};
+            document.getElementById('rgbR').textContent = rgb.r;
+            document.getElementById('rgbG').textContent = rgb.g;
+            document.getElementById('rgbB').textContent = rgb.b;
+            document.getElementById('rgbRBar').style.width = (rgb.r / 255 * 100) + '%';
+            document.getElementById('rgbGBar').style.width = (rgb.g / 255 * 100) + '%';
+            document.getElementById('rgbBBar').style.width = (rgb.b / 255 * 100) + '%';
+            document.getElementById('rgbPreview').style.backgroundColor =
+                `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
+
+            // 舵机
+            const servos = data.servos || [90, 90, 90, 90, 90, 90];
+            for (let i = 0; i < 6; i++) {
+                const angle = servos[i] || 90;
+                document.getElementById('servo' + i).textContent = angle + '°';
+                document.getElementById('servo' + i + 'Bar').style.width = (angle / 180 * 100) + '%';
+            }
+
+            // 原始数据
+            document.getElementById('rawData').textContent = JSON.stringify(data, null, 2);
+        }
+
+        // 定期更新统计
+        setInterval(() => {
+            fetch('/api/stats')
+                .then(r => r.json())
+                .then(stats => {
+                    document.getElementById('packets').textContent = stats.packets_received;
+                });
+        }, 1000);
+
+        // 检查连接超时
+        setInterval(() => {
+            if (lastDataTime > 0 && Date.now() - lastDataTime > 3000) {
+                document.getElementById('statusIndicator').className = 'w-4 h-4 rounded-full status-offline';
+            }
+        }, 1000);
+    </script>
+</body>
+</html>
