@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-飞腾派V3 BLE蓝牙接收服务
-功能: 通过BLE接收Arduino蓝牙模块的数据, 实时显示和Web展示
+飞腾派V3 BLE双向控制服务
+功能:
+  - 接收Arduino传感器数据 (JSON格式)
+  - 发送控制命令给Arduino (舵机角度等)
+  - Web界面实时显示和控制
 
 依赖: pip install bleak flask flask-socketio eventlet
 运行: python ble_receiver.py
-
-BLE模块: DX-BT24 (或其他BLE串口透传模块)
 """
 
 import asyncio
@@ -14,19 +15,17 @@ import json
 import threading
 import time
 from bleak import BleakClient, BleakScanner
-from bleak.backends.characteristic import GATTFormat
 from flask import Flask, render_template, jsonify
 from flask_socketio import SocketIO, emit
 
 #============================================
 # 配置
 #============================================
-# DX-BT24 常用UUID (根据实际模块可能需要调整)
-# 标准BLE串口服务UUID
+# BLE UUID - DX-BT24 模块常用
 BLE_SERVICE_UUID = "0000FFE0-0000-1000-8000-00805F9B34FB"
 BLE_CHAR_UUID = "0000FFE1-0000-1000-8000-00805F9B34FB"
 
-# 备用UUID (某些模块使用)
+# 备用UUID
 ALT_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 ALT_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 
@@ -41,6 +40,9 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 # 全局数据存储
 latest_data = {
     "timestamp": 0,
+    "distance": 0,
+    "accel": {"x": 0, "y": 0, "z": 0},
+    "gyro": {"x": 0, "y": 0, "z": 0},
     "servos": [90, 90, 90, 90, 90, 90],
     "rgb": {"r": 0, "g": 0, "b": 0},
     "buzzer": False,
@@ -53,25 +55,73 @@ ble_state = {
     "connected": False,
     "device_name": "",
     "device_addr": "",
-    "last_seen": 0
+    "last_seen": 0,
+    "last_cmd_time": 0
 }
 
 # 统计数据
 stats = {
     "packets_received": 0,
     "packets_error": 0,
+    "commands_sent": 0,
     "start_time": time.time()
 }
 
-# 当前使用的UUID对
-current_uuids = (BLE_SERVICE_UUID, BLE_CHAR_UUID)
+# BLE客户端引用（用于发送命令）
+ble_client = None
+send_lock = threading.Lock()
+
+#============================================
+# BLE命令发送
+#============================================
+def send_command(cmd):
+    """发送命令给Arduino"""
+    global ble_client, stats
+
+    if ble_client and ble_client.is_connected:
+        try:
+            with send_lock:
+                ble_client.write(cmd.encode('utf-8'))
+                stats["commands_sent"] += 1
+                ble_state["last_cmd_time"] = time.time()
+                if DEBUG:
+                    print(f"[BLE] TX: {cmd.strip()}")
+        except Exception as e:
+            print(f"[BLE] Write error: {e}")
+
+#============================================
+# 命令格式化函数
+#============================================
+def set_servo(index, angle):
+    """设置单个舵机角度"""
+    cmd = chr(ord('A') + index) + str(angle) + "$"
+    send_command(cmd)
+
+def set_rgb(r, g, b):
+    """设置RGB颜色"""
+    send_command(f"G{r}$")
+    send_command(f"H{g}$")
+    send_command(f"I{b}$")
+    send_command("J$")
+
+def set_buzzer(on):
+    """设置蜂鸣器"""
+    cmd = f"Z{'1' if on else '0'}$"
+    send_command(cmd)
+
+def set_all_servos(angles):
+    """一次性设置所有舵机角度"""
+    for i, angle in enumerate(angles):
+        if 0 <= i < 6:
+            cmd = chr(ord('A') + i) + str(angle) + "$"
+            send_command(cmd)
 
 #============================================
 # BLE接收任务
 #============================================
 async def ble_receiver():
     """BLE接收协程"""
-    global ble_state, latest_data, stats, current_uuids
+    global ble_client, ble_state, latest_data, stats
 
     while True:
         try:
@@ -95,8 +145,9 @@ async def ble_receiver():
 
             print(f"[BLE] Found: {target_device.name} ({target_device.address})")
 
-            # 尝试连接
+            # 连接
             async with BleakClient(target_device.address) as client:
+                ble_client = client
                 print(f"[BLE] Connected to {target_device.name}")
 
                 ble_state["connected"] = True
@@ -111,12 +162,8 @@ async def ble_receiver():
                 except:
                     pass
 
-                # 发现服务
+                # 查找服务
                 services = client.services
-                if DEBUG:
-                    print(f"[BLE] Services: {[s.uuid for s in services]}")
-
-                # 查找可用的服务
                 target_service = None
                 target_char = None
 
@@ -130,7 +177,6 @@ async def ble_receiver():
                         break
 
                 if target_service and target_char:
-                    current_uuids = (target_service.uuid, target_char.uuid)
                     print(f"[BLE] Using Service: {target_service.uuid}")
                     print(f"[BLE] Using Characteristic: {target_char.uuid}")
 
@@ -142,13 +188,22 @@ async def ble_receiver():
                         try:
                             data_str = data.decode('utf-8').strip()
                             if DEBUG:
-                                print(f"[BLE] RX: {data_str[:60]}...")
+                                print(f"[BLE] RX: {data_str[:80]}...")
 
                             stats["packets_received"] += 1
                             ble_state["last_seen"] = time.time()
 
-                            # 解析命令
-                            parse_and_update(data_str)
+                            # 判断是JSON还是控制命令
+                            if data_str.startswith('{') and data_str.endswith('}'):
+                                # JSON格式 - 传感器数据
+                                parse_json_data(data_str)
+                            elif len(data_str) >= 2 and data_str[-1] == '$':
+                                # 控制命令格式 - 透传的命令回复
+                                parse_command_response(data_str)
+                            else:
+                                # 其他数据
+                                if DEBUG:
+                                    print(f"[BLE] Unknown format: {data_str[:60]}")
 
                             # 通过WebSocket推送更新
                             socketio.emit('data_update', latest_data)
@@ -159,7 +214,7 @@ async def ble_receiver():
                             print(f"[Error] Parse failed: {e}")
 
                     await client.start_notify(target_char.uuid, notification_handler)
-                    print("[BLE] Notifications enabled, waiting for data...")
+                    print("[BLE] Notifications enabled")
 
                     # 保持连接
                     while client.is_connected:
@@ -171,11 +226,7 @@ async def ble_receiver():
                             pass
 
                 else:
-                    print("[BLE] Target service/char not found, listing all:")
-                    for service in services:
-                        print(f"  Service: {service.uuid}")
-                        for char in service.characteristics:
-                            print(f"    Char: {char.uuid} ({char.properties})")
+                    print("[BLE] Target service/char not found")
 
         except asyncio.TimeoutError:
             print("[BLE] Scan timeout, retrying...")
@@ -186,17 +237,46 @@ async def ble_receiver():
         await asyncio.sleep(2)
 
 #============================================
-# 命令解析 (匹配Arduino recv_handler协议)
+# JSON数据解析 (Arduino发送的传感器数据)
 #============================================
-def parse_and_update(data_str):
-    """解析BLE收到的命令"""
+def parse_json_data(data_str):
+    """解析Arduino发送的JSON传感器数据"""
     global latest_data
 
-    if not data_str or len(data_str) < 2:
+    try:
+        parsed = json.loads(data_str)
+
+        with data_lock:
+            latest_data["timestamp"] = parsed.get("t", 0)
+            latest_data["distance"] = parsed.get("d", 0)
+            latest_data["accel"] = {
+                "x": parsed.get("ax", 0),
+                "y": parsed.get("ay", 0),
+                "z": parsed.get("az", 0)
+            }
+            latest_data["gyro"] = {
+                "x": parsed.get("gx", 0),
+                "y": parsed.get("gy", 0),
+                "z": parsed.get("gz", 0)
+            }
+            latest_data["servos"] = parsed.get("s", latest_data["servos"])
+
+    except json.JSONDecodeError as e:
+        if DEBUG:
+            print(f"[Error] JSON parse failed: {e}")
+
+#============================================
+# 命令响应解析 (Arduino透传的命令回显)
+#============================================
+def parse_command_response(data_str):
+    """解析Arduino透传的命令回显"""
+    global latest_data
+
+    if len(data_str) < 2:
         return
 
     cmd = data_str[0]
-    value_str = data_str[1:].strip()
+    value_str = data_str[1:-1].strip()  # 去掉首字符和末尾$
 
     try:
         value = int(value_str) if value_str else 0
@@ -204,8 +284,6 @@ def parse_and_update(data_str):
         value = 0
 
     with data_lock:
-        latest_data["timestamp"] = int(time.time() * 1000)
-
         if cmd == 'A':
             latest_data["servos"][0] = value
         elif cmd == 'B':
@@ -225,33 +303,7 @@ def parse_and_update(data_str):
         elif cmd == 'I':
             latest_data["rgb"]["b"] = value
         elif cmd == 'Z':
-            if value_str == '1':
-                latest_data["buzzer"] = True
-            else:
-                latest_data["buzzer"] = False
-
-#============================================
-# BLE扫描测试 (用于查找设备UUID)
-#============================================
-async def scan_devices():
-    """扫描附近BLE设备"""
-    print("=" * 50)
-    print("  BLE Device Scanner")
-    print("=" * 50)
-
-    devices = await BleakScanner.discover(timeout=5.0)
-
-    if not devices:
-        print("No devices found.")
-        return
-
-    print(f"\nFound {len(devices)} devices:\n")
-    for d in devices:
-        print(f"  Name: {d.name or 'Unknown'}")
-        print(f"  Address: {d.address}")
-        print(f"  RSSI: {d.rssi} dBm")
-        print(f"  Metadata: {d.metadata}")
-        print("-" * 40)
+            latest_data["buzzer"] = (value_str == '1')
 
 #============================================
 # Flask路由
@@ -279,16 +331,14 @@ def get_stats():
     return jsonify({
         "packets_received": stats["packets_received"],
         "packets_error": stats["packets_error"],
+        "commands_sent": stats["commands_sent"],
         "uptime_seconds": int(uptime),
         "error_rate": stats["packets_error"] / max(1, stats["packets_received"]) * 100
     })
 
-@app.route('/api/scan')
-def scan():
-    """触发BLE扫描"""
-    asyncio.create_task(scan_devices())
-    return jsonify({"status": "scanning"})
-
+#============================================
+# WebSocket事件
+#============================================
 @socketio.on('connect')
 def on_connect():
     print("[WebSocket] Client connected")
@@ -299,13 +349,34 @@ def on_connect():
 def on_disconnect():
     print("[WebSocket] Client disconnected")
 
+@socketio.on('control')
+def handle_control(data):
+    """处理控制命令"""
+    cmd_type = data.get('type')
+    if cmd_type == 'servo':
+        index = data.get('index', 0)
+        angle = data.get('angle', 90)
+        set_servo(index, angle)
+    elif cmd_type == 'rgb':
+        r = data.get('r', 0)
+        g = data.get('g', 0)
+        b = data.get('b', 0)
+        set_rgb(r, g, b)
+    elif cmd_type == 'buzzer':
+        on = data.get('on', False)
+        set_buzzer(on)
+    elif cmd_type == 'all_servos':
+        angles = data.get('angles', [90, 90, 90, 90, 90, 90])
+        set_all_servos(angles)
+    emit('data_update', latest_data)
+
 #============================================
 # 主函数
 #============================================
 def main():
     """主入口"""
     print("=" * 50)
-    print("  Phytium Pi V3 - BLE Data Receiver")
+    print("  Phytium Pi V3 - BLE双向控制服务")
     print("=" * 50)
     print(f"  Device prefix: {DEVICE_NAME_PREFIX}")
     print(f"  Web Interface: http://0.0.0.0:5000")
